@@ -1,0 +1,41 @@
+name: Tender Radar Daily
+
+on:
+  schedule:
+    # 07:00 UTC = 10:00 по Москве (UTC+3)
+    - cron: "0 7 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tender-radar
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run tender radar
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python tender_radar.py
+
+      - name: Commit state
+        run: |
+          git config user.name "tender-radar-bot"
+          git config user.email "tender-radar-bot@users.noreply.github.com"
+          git add tender-radar/state/seen.json
+          if ! git diff --cached --quiet; then
+            git commit -m "state: update seen orders"
+            git push
+          fi
