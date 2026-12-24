@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Tender Radar — ежедневный облачный мониторинг заказов по тендерам и автоматизации.
+Tender Radar v2 — ежедневный мониторинг заказов с бесплатными откликами.
 
-Работает в GitHub Actions по расписанию. Ищет новые заказы на публичных
-листингах freelance.tg, фильтрует по ключевым словам, шлёт сводку в Telegram
-через бота и сохраняет состояние прочитанных заказов в state/seen.json.
+Источники:
+  1. freelance.tg — 4 тематические ленты (automation, programmers, parsing,
+     integrations). Отклик через прямую ссылку на площадку-источник.
+  2. FL.ru — лента проектов /projects/ (отклики на проекты «для всех» бесплатны).
 
-Зависимости: только стандартная библиотека Python.
-Секреты (环境变量): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+Фильтр по ключевым словам (релевантность 5/3), дедупликация через state/seen.json,
+отправка сводки в Telegram. Зависимости: только стандартная библиотека Python.
+Секреты (переменные окружения): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
 """
 
 import html
@@ -17,23 +19,41 @@ import os
 import re
 import sys
 import urllib.request
+import urllib.parse
 from datetime import datetime, timezone, timedelta
 
+# консоль Windows может быть в cp1251 — принудительно UTF-8
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 MSK = timezone(timedelta(hours=3))
-BASE = "https://freelance.tg"
-SOURCES = [
+TG_BASE = "https://freelance.tg"
+TG_SOURCES = [
     "/zakazy/automation",
     "/zakazy/programmers",
     "/zakazy/parsing",
     "/zakazy/integrations",
 ]
+FLRU_BASE = "https://www.fl.ru"
+FLRU_SOURCES = [
+    "/projects/",
+    "/projects/?page=2",
+]
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "seen.json")
 MAX_CHUNK = 3500
+MAX_ITEMS = 25
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
-# Релевантность: 5 — прицельно под ИИ-анализатор тендеров; 3 — общая автоматизация/боты
-RElevance_HIGH = re.compile(r"тендер|закупк|n8n|еис|44-фз|223-фз", re.I)
-RElevance_MID = re.compile(r"бот|автоматиз|ии-|иИ |ai-|нейро|чат-бот|make\.com|zapier", re.I)
+# Релевантность: 5 — прицельно под тендеры/закупки; 3 — боты/автоматизация/парсинг
+# «бот» и «ИИ» — только как отдельные слова (иначе срабатывают внутри «работа», «компании»)
+RELEVANCE_HIGH = re.compile(r"тендер|закупк|n8n|еис|44-фз|223-фз", re.I)
+RELEVANCE_MID = re.compile(
+    r"(?<![а-яёa-zA-Z0-9])бот|чат-бот|автоматиз|"
+    r"(?<![а-яёa-zA-Z0-9])ИИ|ai-|нейро|"
+    r"make\.com|zapier|парсинг|спарси|интеграц|битрикс|bitrix", re.I)
 
 
 def fetch(url: str) -> str:
@@ -48,15 +68,25 @@ def strip_tags(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def parse_listings(page_html: str):
-    """Возвращает список словарей {id, title, budget, date, closed, text}."""
+def relevance(item) -> int:
+    # 5/5 — по названию и описанию; 3/5 — только по названию (описания шумят)
+    title, text = item["title"], item["text"]
+    if RELEVANCE_HIGH.search(title) or RELEVANCE_HIGH.search(text):
+        return 5
+    if RELEVANCE_MID.search(title):
+        return 3
+    return 0
+
+
+# ---------- freelance.tg ----------
+
+def parse_freelance_tg(page_html: str):
     items = []
     for m in re.finditer(r'href="/project/(\d+)"[^>]*>(.*?)</a>', page_html, re.S):
         pid, title_html = m.group(1), m.group(2)
         title = strip_tags(title_html)
         if not title:
             continue
-        # окно после ссылки: статус, даты, бюджет
         tail = page_html[m.end(): m.end() + 900]
         tail_txt = strip_tags(tail)
         budget_m = re.search(r"(\d[\d\s]{2,}(?:\s*[-–—]\s*\d[\d\s]*)?)\s*₽", tail_txt)
@@ -64,31 +94,74 @@ def parse_listings(page_html: str):
             "по договорённости" if "договорённости" in tail_txt else "не указан")
         date_m = re.search(r"(\d{2}\.\d{2}\.\d{4})", tail_txt)
         date = date_m.group(1) if date_m else ""
-        closed = ("Закрыто" in tail_txt) or ("не подтверждена" in tail_txt)
+        closed = ("Закрыто" in tail_txt) or ("Закрыт" in tail_txt) or \
+                 ("не подтверждена" in tail_txt) or ("В архиве" in tail_txt)
         items.append({
-            "id": pid, "title": title, "budget": budget,
-            "date": date, "closed": closed, "text": tail_txt[:300],
+            "key": "tg:" + pid, "platform": "freelance.tg",
+            "url": TG_BASE + "/project/" + pid,
+            "title": title, "budget": budget, "date": date,
+            "closed": closed, "text": tail_txt[:300],
         })
-    # дедуп по id внутри страницы
     uniq = {}
     for it in items:
-        uniq.setdefault(it["id"], it)
+        uniq.setdefault(it["key"], it)
     return list(uniq.values())
 
 
-def relevance(item) -> int:
-    blob = item["title"] + " " + item["text"]
-    if RElevance_HIGH.search(blob):
-        return 5
-    if RElevance_MID.search(blob):
-        return 3
-    return 0
+# ---------- FL.ru ----------
 
+def parse_flru(page_html: str):
+    items = []
+    # лента разбита на блоки id="project-item<ID>"
+    parts = re.split(r'id="project-item(\d+)"', page_html)
+    # parts: [pre, id1, seg1, id2, seg2, ...]
+    for i in range(1, len(parts) - 1, 2):
+        pid = parts[i]
+        seg = parts[i + 1][:6000]
+        # заголовок и ссылка
+        title_m = re.search(r'href="(/projects/' + pid + r'/[^"]+)"[^>]*>(.*?)</a>', seg, re.S)
+        if not title_m:
+            continue
+        title = strip_tags(title_m.group(2))
+        if not title:
+            continue
+        url = FLRU_BASE + title_m.group(1)
+        # бюджет: число с &nbsp;-разделителями перед знаком рубля
+        price_m = re.search(r"(\d+(?:&nbsp;\d+)*)(?:&nbsp;|\s)*<span class=\"fl-rub\">", seg)
+        if price_m:
+            budget = price_m.group(1).replace("&nbsp;", " ") + " ₽"
+        elif "Бюджет по договорённости" in seg or "по договорённости" in seg:
+            budget = "по договорённости"
+        else:
+            budget = "не указан"
+        # описание
+        desc_m = re.search(r'b-post__txt[^>]*>(.*?)</div>', seg, re.S)
+        text = strip_tags(desc_m.group(1))[:300] if desc_m else ""
+        date_m = re.search(r"(\d{2}\.\d{2}\.\d{4})", seg)
+        if date_m:
+            date = date_m.group(1)
+        else:
+            rel_m = re.search(r"\b(сегодня|вчера|позавчера)\b", seg)
+            date = rel_m.group(1) if rel_m else ""
+        closed = ("Проект выполнен" in seg) or ("Работа выбрана" in seg)
+        items.append({
+            "key": "flru:" + pid, "platform": "FL.ru",
+            "url": url, "title": title, "budget": budget,
+            "date": date, "closed": closed, "text": text,
+        })
+    return items
+
+
+# ---------- состояние ----------
 
 def load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            st = json.load(f)
+        # миграция со старого формата (голые числовые ID) на новый (tg:/flru:)
+        if st.get("seen") and all(not str(x).startswith(("tg:", "flru:")) for x in st["seen"][:5]):
+            st["seen"] = ["tg:" + str(x) for x in st.get("seen", [])]
+        return st
     except Exception:
         return {"seen": [], "last_run": None}
 
@@ -99,6 +172,8 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=1)
 
 
+# ---------- Telegram ----------
+
 def send_telegram(text: str):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
@@ -106,16 +181,14 @@ def send_telegram(text: str):
         print("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID не заданы — пропускаю отправку")
         return False
     chunks = []
-    lines = text.split("\n")
     cur = ""
-    for line in lines:
+    for line in text.split("\n"):
         if len(cur) + len(line) + 1 > MAX_CHUNK and cur:
             chunks.append(cur)
             cur = ""
         cur += line + "\n"
     if cur.strip():
         chunks.append(cur)
-    import urllib.parse
     for ch in chunks:
         data = urllib.parse.urlencode({"chat_id": chat_id, "text": ch}).encode()
         req = urllib.request.Request(
@@ -127,34 +200,44 @@ def send_telegram(text: str):
     return True
 
 
+# ---------- main ----------
+
 def main():
     state = load_state()
     seen = set(state.get("seen", []))
     today = datetime.now(MSK).strftime("%d.%m.%Y")
     fresh, errors = [], []
-    for path in SOURCES:
+
+    for path in TG_SOURCES:
         try:
-            page = fetch(BASE + path)
-            for it in parse_listings(page):
+            for it in parse_freelance_tg(fetch(TG_BASE + path)):
                 it["relevance"] = relevance(it)
-                if it["id"] not in seen and it["relevance"] >= 3:
+                if it["key"] not in seen and it["relevance"] >= 3:
                     fresh.append(it)
         except Exception as e:
-            errors.append("%s: %s" % (path, e))
-    # сортировка: сначала релевантность 5, потом открытые
-    fresh.sort(key=lambda x: (-x["relevance"], x["closed"], x["date"]))
-    # ограничение длины отчёта
-    fresh = fresh[:25]
+            errors.append("freelance.tg%s: %s" % (path, e))
 
-    lines = ["📡 Tender Radar — %s" % today]
+    for path in FLRU_SOURCES:
+        try:
+            for it in parse_flru(fetch(FLRU_BASE + path)):
+                it["relevance"] = relevance(it)
+                if it["key"] not in seen and it["relevance"] >= 3:
+                    fresh.append(it)
+        except Exception as e:
+            errors.append("FL.ru%s: %s" % (path, e))
+
+    fresh.sort(key=lambda x: (-x["relevance"], x["closed"], x["date"]))
+    fresh = fresh[:MAX_ITEMS]
+
+    lines = ["📡 Tender Radar v2 — %s" % today]
     if fresh:
-        lines.append("Новых заказов: %d" % len(fresh))
+        lines.append("Новых заказов: %d (freelance.tg + FL.ru, отклики бесплатные):" % len(fresh))
         for i, it in enumerate(fresh, 1):
             mark = "✅" if not it["closed"] else "⛔"
             lines.append(
-                "%d. [%d/5] %s %s — %s — %s\n    %s/project/%s" % (
-                    i, it["relevance"], it["title"], mark, it["budget"],
-                    it["date"] or "дата не указана", BASE, it["id"]))
+                "%d. [%d/5] %s — %s %s — %s — %s\n    %s" % (
+                    i, it["relevance"], it["title"], it["platform"], mark,
+                    it["budget"], it["date"] or "дата не указана", it["url"]))
     else:
         lines.append("Новых релевантных заказов за сутки нет.")
     if errors:
@@ -163,7 +246,7 @@ def main():
     print(report)
 
     for it in fresh:
-        seen.add(it["id"])
+        seen.add(it["key"])
     state["seen"] = sorted(seen)[-3000:]
     state["last_run"] = datetime.now(MSK).isoformat()
     save_state(state)
