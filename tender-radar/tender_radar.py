@@ -45,6 +45,10 @@ FLRU_SOURCES = [
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "seen.json")
 MAX_CHUNK = 3500
 MAX_ITEMS = 25
+# Правило команды: откликаться только при бюджете от MIN_BUDGET.
+# Заказы с указанным бюджетом ниже порога отсеиваются;
+# «по договорённости» / «не указан» — остаются (бюджет может быть любым).
+MIN_BUDGET = 10000
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 # Релевантность: 5 — прицельно под тендеры/закупки; 3 — боты/автоматизация/парсинг
@@ -76,6 +80,16 @@ def relevance(item) -> int:
     if RELEVANCE_MID.search(title):
         return 3
     return 0
+
+
+def budget_ok(item) -> bool:
+    """Правило: минимум MIN_BUDGET. Численный бюджет ниже порога — отсеиваем.
+    Без числа («по договорённости», «не указан») — пропускаем заказ."""
+    nums = [int(x.replace(" ", "")) for x in re.findall(r"\d[\d\s]*\d|\d+", item["budget"])
+            if x.replace(" ", "").isdigit()]
+    if not nums:
+        return True
+    return max(nums) >= MIN_BUDGET
 
 
 # ---------- freelance.tg ----------
@@ -212,7 +226,7 @@ def main():
         try:
             for it in parse_freelance_tg(fetch(TG_BASE + path)):
                 it["relevance"] = relevance(it)
-                if it["key"] not in seen and it["relevance"] >= 3:
+                if it["key"] not in seen and it["relevance"] >= 3 and budget_ok(it):
                     fresh.append(it)
         except Exception as e:
             errors.append("freelance.tg%s: %s" % (path, e))
@@ -221,7 +235,7 @@ def main():
         try:
             for it in parse_flru(fetch(FLRU_BASE + path)):
                 it["relevance"] = relevance(it)
-                if it["key"] not in seen and it["relevance"] >= 3:
+                if it["key"] not in seen and it["relevance"] >= 3 and budget_ok(it):
                     fresh.append(it)
         except Exception as e:
             errors.append("FL.ru%s: %s" % (path, e))
@@ -231,7 +245,7 @@ def main():
 
     lines = ["📡 Tender Radar v2 — %s" % today]
     if fresh:
-        lines.append("Новых заказов: %d (freelance.tg + FL.ru, отклики бесплатные):" % len(fresh))
+        lines.append("Новых заказов: %d (бюджет от 10 000 ₽ или по договорённости):" % len(fresh))
         for i, it in enumerate(fresh, 1):
             mark = "✅" if not it["closed"] else "⛔"
             lines.append(
