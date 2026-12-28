@@ -4,9 +4,11 @@
 Tender Radar v2 — ежедневный мониторинг заказов с бесплатными откликами.
 
 Источники:
-  1. freelance.tg — 4 тематические ленты (automation, programmers, parsing,
-     integrations). Отклик через прямую ссылку на площадку-источник.
-  2. FL.ru — лента проектов /projects/ (отклики на проекты «для всех» бесплатны).
+  1. freelance.tg — 5 тематических лент (automation, programmers, parsing,
+     ai-agents, integrations). Отклик через прямую ссылку на площадку-источник.
+  2. FL.ru — общая лента проектов + целевые категории (программирование, ИИ,
+     автоматизация бизнеса, Битрикс24). Отклики на проекты «для всех» бесплатны.
+  3. Weblancer — лента /jobs/ (отклики бесплатные после регистрации).
 
 Фильтр по ключевым словам (релевантность 5/3), дедупликация через state/seen.json,
 отправка сводки в Telegram. Зависимости: только стандартная библиотека Python.
@@ -42,6 +44,15 @@ FLRU_BASE = "https://www.fl.ru"
 FLRU_SOURCES = [
     "/projects/",
     "/projects/?page=2",
+    # целевые категории (те же блоки HTML, что и в общей ленте)
+    "/projects/category/programmirovanie/",
+    "/projects/category/ai-iskusstvenniy-intellekt/",
+    "/projects/category/avtomatizaciya-biznesa/",
+    "/projects/category/avtomatizaciya-biznesa/bitrix24/",
+]
+WB_BASE = "https://www.weblancer.net"
+WB_SOURCES = [
+    "/jobs/",
 ]
 STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "seen.json")
 MAX_CHUNK = 3500
@@ -167,14 +178,70 @@ def parse_flru(page_html: str):
     return items
 
 
+# ---------- Weblancer ----------
+
+# Курсы для грубой нормализации бюджетов к рублям (правило MIN_BUDGET).
+USD_RATE = 90
+UAH_RATE = 2.2
+
+
+def parse_weblancer(page_html: str):
+    items = []
+    # лента разбита на блоки <article>...</article>
+    for block_m in re.finditer(r"<article\b.*?</article>", page_html, re.S):
+        seg = block_m.group(0)
+        # id и ссылка заказа: /freelance/<категория>-<id>/<заголовок>-<jobid>/
+        link_m = re.search(r'href="(/freelance/[^"]+?-(\d+)/)"', seg)
+        if not link_m:
+            continue
+        jid, url_path = link_m.group(2), link_m.group(1)
+        title_m = re.search(r"<h2[^>]*>.*?<a[^>]*>(.*?)</a>", seg, re.S)
+        if not title_m:
+            continue
+        title = strip_tags(title_m.group(1))
+        if not title:
+            continue
+        desc_m = re.search(r'<p class="text-gray-600[^"]*"[^>]*>(.*?)</p>', seg, re.S)
+        text = strip_tags(desc_m.group(1))[:300] if desc_m else ""
+        date_m = re.search(r"(\d{2}\.\d{2}\.\d{4})", strip_tags(seg))
+        date = date_m.group(1) if date_m else ""
+        # бюджет: число со знаком валюты (₽ / $ / грн)
+        seg_txt = strip_tags(seg)
+        budget_m = re.search(
+            r"(\d[\d\s]*(?:\s*[-–—]\s*\d[\d\s]*)?)\s*(₽|\$|грн)", seg_txt)
+        if budget_m:
+            raw = budget_m.group(1).replace("\n", " ").strip()
+            cur = budget_m.group(2)
+            nums = [int(x.replace(" ", "")) for x in re.findall(r"\d[\d\s]*\d|\d+", raw)
+                    if x.replace(" ", "").isdigit()]
+            if nums and cur == "$":
+                budget = "%d ₽ (≈%s $)" % (max(nums) * USD_RATE, raw)
+            elif nums and cur == "грн":
+                budget = "%d ₽ (≈%s грн)" % (int(max(nums) * UAH_RATE), raw)
+            else:
+                budget = raw + " ₽"
+        else:
+            budget = "не указан"
+        items.append({
+            "key": "wb:" + jid, "platform": "Weblancer",
+            "url": WB_BASE + url_path,
+            "title": title, "budget": budget, "date": date,
+            "closed": False, "text": text,
+        })
+    uniq = {}
+    for it in items:
+        uniq.setdefault(it["key"], it)
+    return list(uniq.values())
+
+
 # ---------- состояние ----------
 
 def load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
             st = json.load(f)
-        # миграция со старого формата (голые числовые ID) на новый (tg:/flru:)
-        if st.get("seen") and all(not str(x).startswith(("tg:", "flru:")) for x in st["seen"][:5]):
+        # миграция со старого формата (голые числовые ID) на новый (tg:/flru:/wb:)
+        if st.get("seen") and all(not str(x).startswith(("tg:", "flru:", "wb:")) for x in st["seen"][:5]):
             st["seen"] = ["tg:" + str(x) for x in st.get("seen", [])]
         return st
     except Exception:
@@ -240,6 +307,21 @@ def main():
                     fresh.append(it)
         except Exception as e:
             errors.append("FL.ru%s: %s" % (path, e))
+
+    for path in WB_SOURCES:
+        try:
+            for it in parse_weblancer(fetch(WB_BASE + path)):
+                it["relevance"] = relevance(it)
+                if it["key"] not in seen and it["relevance"] >= 3 and budget_ok(it):
+                    fresh.append(it)
+        except Exception as e:
+            errors.append("Weblancer%s: %s" % (path, e))
+
+    # дедупликация внутри прогона (один заказ может быть в нескольких лентах/категориях)
+    uniq = {}
+    for it in fresh:
+        uniq.setdefault(it["key"], it)
+    fresh = list(uniq.values())
 
     fresh.sort(key=lambda x: (-x["relevance"], x["closed"], x["date"]))
     fresh = fresh[:MAX_ITEMS]
