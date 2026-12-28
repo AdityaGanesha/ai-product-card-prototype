@@ -35,6 +35,7 @@ TG_SOURCES = [
     "/zakazy/automation",
     "/zakazy/programmers",
     "/zakazy/parsing",
+    "/zakazy/ai-agents",
     "/zakazy/integrations",
 ]
 FLRU_BASE = "https://www.fl.ru"
